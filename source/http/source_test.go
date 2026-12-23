@@ -2,8 +2,10 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/containerd/containerd/content/local"
@@ -185,6 +187,86 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	name := "escape" + identity.NewID()
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: "../../" + name}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.TODO())
+			ref = nil
+		}
+	}()
+
+	// the file must be written inside the snapshot, not outside of it
+	dt, err := readFile(ctx, ref, name)
+	require.NoError(t, err)
+	require.Equal(t, dt, []byte("content1"))
+
+	ref.Release(context.TODO())
+	ref = nil
+}
+
+func TestHTTPGetFileNameTraversal(t *testing.T) {
+	t.Parallel()
+
+	withContentDisposition := func(v string) *http.Response {
+		resp := &http.Response{Header: http.Header{}}
+		resp.Header.Set("Content-Disposition", v)
+		return resp
+	}
+
+	tests := []struct {
+		name     string
+		url      string
+		filename string
+		resp     *http.Response
+	}{
+		{name: "filename_traversal", url: "http://example.com/foo", filename: "../../escape"},
+		{name: "filename_absolute", url: "http://example.com/foo", filename: "/etc/passwd"},
+		{name: "filename_dot_dot", url: "http://example.com/foo", filename: ".."},
+		{name: "content_disposition_dot_dot", url: "http://example.com/foo", resp: withContentDisposition(`attachment; filename=".."`)},
+		{name: "url_dot_dot", url: "http://example.com/.."},
+		{name: "url_escaped_backslash", url: "http://example.com/..%5C..%5Cescape"},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := getFileName(tc.url, tc.filename, tc.resp)
+			require.NotEmpty(t, fn)
+			require.NotEqual(t, ".", fn)
+			require.NotEqual(t, "..", fn)
+			require.Equal(t, filepath.Base(fn), fn)
+			require.False(t, strings.ContainsRune(fn, filepath.Separator), "file name %q contains a path separator", fn)
+		})
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {
